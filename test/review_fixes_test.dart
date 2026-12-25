@@ -478,13 +478,59 @@ destination: default
       expect(isNewerVersion('3.0.6', '3.1.0'), false);
     });
 
-    test('油猴脚本分发与安全防回归：含更新地址、不泄露 CFG、无多余 el.click 补刀', () {
+    test('油猴脚本分发、版本对齐与安全防回归：全库版本号一致、不泄露 CFG、无多余 el.click 补刀', () {
+      final pubspec = File('pubspec.yaml').readAsStringSync();
+      final verMatch = RegExp(
+        r'^version:\s*(\d+\.\d+\.\d+)(?:\+\d+)?\s*$',
+        multiLine: true,
+      ).firstMatch(pubspec);
+      expect(verMatch, isNotNull, reason: 'pubspec.yaml 缺少合法 version');
+      final ver = verMatch!.group(1)!;
+
       final js = File('userscript/米家极客版-自动登录.user.js').readAsStringSync();
-      expect(js, contains('@version      3.1.0'));
+      expect(
+        RegExp(r'^//\s*@version\s+' + RegExp.escape(ver) + r'\s*$',
+                multiLine: true)
+            .hasMatch(js),
+        isTrue,
+        reason: '油猴脚本 @version 必须与 pubspec.yaml ($ver) 一致',
+      );
       expect(js, contains('@downloadURL'));
       expect(js, contains('@updateURL'));
       expect(js, isNot(contains('cfg: CFG')));
       expect(js, isNot(contains('try { el.click(); } catch (e) {}')));
+
+      expect(
+        File('lib/main.dart').readAsStringSync(),
+        contains("defaultValue: '$ver'"),
+        reason: 'lib/main.dart 的 kVersion 默认值需与 pubspec.yaml ($ver) 一致',
+      );
+      expect(
+        File('lib/services/code_service.dart').readAsStringSync(),
+        contains("this.version = '$ver'"),
+        reason: 'lib/services/code_service.dart 默认版本需与 pubspec.yaml ($ver) 一致',
+      );
+      expect(
+        File('assets/使用说明.txt').readAsStringSync(),
+        contains('EzMiGeek (v$ver '),
+        reason: 'assets/使用说明.txt 首行版本需与 pubspec.yaml ($ver) 一致',
+      );
+    });
+
+    test('油猴脚本核心登录态恢复与设备发现行为真执行全过', () async {
+      final r = await _runNodeScript(['test/userscript_harness.mjs']);
+      final out = r.stdout.toString();
+      final Map<String, Object?> j;
+      try {
+        j = Map<String, Object?>.from(jsonDecode(out) as Map);
+      } catch (_) {
+        fail('userscript harness 没跑起来：${r.stderr}\n$out');
+      }
+      expect(j['ok'], true, reason: out);
+      for (final item in (j['results'] as List)) {
+        final m = Map<String, Object?>.from(item as Map);
+        expect(m['pass'], true, reason: '${m['name']} — ${m['detail']}');
+      }
     });
   });
 }

@@ -34,7 +34,7 @@ import 'ui/window_fit.dart';
 /// 应用版本号（可通过构建参数 `--dart-define=APP_VERSION=x.y.z` 覆盖，保持单一真相源）。
 const String kVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '3.1.0',
+  defaultValue: '3.1.1',
 );
 
 /// --hub 命令行参数的落点（main 里灌进 state.hubOverride）。

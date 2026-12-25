@@ -1,4 +1,4 @@
-﻿EzMiGeek (v3.1.0 · Windows / macOS)
+﻿EzMiGeek (v3.1.1 · Windows / macOS)
 
 作者：|Ezer|
 项目主页与问题反馈：https://github.com/Ezer521/EzMiGeek/issues

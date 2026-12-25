@@ -72,7 +72,7 @@ class CodeService {
     CodeFetcher? fetcher,
     this.credsProvider,
     this.dirOverride,
-    this.version = '3.1.0',
+    this.version = '3.1.1',
   }) : _customFetcher = fetcher;
 
   Future<String> _fetch(String hubIp, String? preferredDid) async {

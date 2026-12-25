@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         米家极客版 · 自动登录
 // @namespace    https://github.com/Ezer521/EzMiGeek
-// @version      3.1.0
+// @version      3.1.1
 // @description  米家自动化极客版自动取码填码登录，换中枢硬件自动识别，断连自动补码，登录过期常驻可重登。
 // @author       |Ezer|
 // @license      MIT
@@ -26,7 +26,7 @@
 /* ============================================================================
    米家极客版 · 自动登录
    原理（全程实测过）：
-     1) 用保存的小米登录态(passToken)换一张 sid=mijia 的 serviceToken；
+     1) 借用当前浏览器已登录的小米账号态换一张 sid=mijia 的 serviceToken；
      2) 带签名调用 core.api.mijia.tech 的 miIO.get_central_link_passcode，
         目标设备是【路由器】而不是中枢网关（码由路由器签发）；
      3) 拿到 6 位码后自动点页面上的虚拟键盘。
@@ -213,38 +213,71 @@
     });
   }
 
-  function readCookieToken(name, domain) {
+  function readCookieToken(name, domain, fallbackUrl) {
     return new Promise(function (resolve) {
-      if (typeof GM_cookie === 'undefined' || !GM_cookie || !GM_cookie.list) return resolve('');
-      try {
-        GM_cookie.list({ name: name, domain: domain }, function (cookies, err) {
-          if (err || !cookies || !cookies.length) return resolve('');
-          resolve(cookies[0].value || '');
-        });
-      } catch (e) { resolve(''); }
+      if (typeof GM_cookie === 'undefined' || !GM_cookie || !GM_cookie.list) {
+        return resolve({ value: '', supported: false });
+      }
+      var queries = [];
+      if (fallbackUrl && isTrustedXiaomiUrl(fallbackUrl)) {
+        queries.push({ name: name, url: fallbackUrl });
+      }
+      queries.push({ name: name, url: 'https://' + domain + '/' });
+      queries.push({ name: name, domain: domain });
+      var idx = 0;
+      function tryNext() {
+        if (idx >= queries.length) return resolve({ value: '', supported: true });
+        try {
+          GM_cookie.list(queries[idx++], function (cookies, err) {
+            if (!err && cookies && cookies.length) {
+              for (var k = cookies.length - 1; k >= 0; k--) {
+                if (cookies[k] && cookies[k].value) {
+                  return resolve({ value: cookies[k].value, supported: true });
+                }
+              }
+            }
+            tryNext();
+          });
+        } catch (e) { tryNext(); }
+      }
+      tryNext();
     });
   }
 
   function parseSetCookie(headers, name) {
     if (!headers) return '';
     var h = String(headers).replace(/\r/g, '\n');
-    var re = new RegExp('(?:^|\\n)set-cookie:\\s*' + name + '=([^;\\s]+)', 'i');
-    var m = re.exec(h);
-    return m ? m[1] : '';
+    var re = new RegExp('(?:^|\\n)set-cookie:\\s*' + name + '=([^;\\s]+)', 'gi');
+    var m, val = '';
+    while ((m = re.exec(h)) !== null) {
+      if (m[1]) val = m[1];
+    }
+    return val;
   }
 
-  var LOGIN_URL = 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia&_json=true&_locale=zh_CN';
+  function isTrustedXiaomiUrl(u) {
+    try {
+      var parsed = new URL(String(u || ''));
+      if (parsed.protocol !== 'https:') return false;
+      return /(^|\.)(xiaomi\.com|mi\.com|mijia\.tech)$/i.test(parsed.hostname);
+    } catch (e) { return false; }
+  }
+
+  var LOGIN_PAGE_URL = 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia';
+  var EXPIRED_HINT = '小米登录态未登录或已过期。点「去小米登录」完成登录，切回本页会自动恢复（或点「刷新登录态」）';
+  var COOKIE_HINT = '已检测到小米登录，但脚本未能读取 serviceToken Cookie。请确认使用新版 Tampermonkey、允许小米域名权限且未处于无痕模式';
 
   var lastMintNote = '';
 
   /* 续期：换一张新的 serviceToken。
-     优先「借浏览器里已经登录的小米账号」——这样连 passToken 都不用过期担忧。
+     优先「借浏览器里已经登录的小米账号」——不在本地持久化明文凭据。
      sid 默认 mijia（打极客版接口用），拉设备列表时要换成 xiaomiio。 */
   function mintToken(cfg, sid, stsDomain) {
-    //   全局变量跨调用残留 + 非 JSON 应答（502 网关页）也算拒绝 → 纯网络
-    //   失败被误报成「登录态过期」。只有「合法 JSON 且明确带 result 拒绝」
-    //   才置位，且每次调用都从 false 开始。
+    // 每次调用清零诊断状态：区分「小米明确返回未登录/拒绝」「读取 Cookie 失败」「纯网络/502 异常」
+    lastMintNote = '';
     var sawApiReject = false;
+    var sawCookieMissing = false;
+    var untrustedErr = null;
     sid = sid || 'mijia';
     stsDomain = stsDomain || 'sts.api.mijia.tech';
     var loginUrl = 'https://account.xiaomi.com/pass/serviceLogin?sid=' + sid +
@@ -268,79 +301,148 @@
     var i = 0;
     function next() {
       if (i >= ways.length) {
-        //   纯网络失败（从没应答）不再误报过期，交回给失败重试流程。
-        if (!sawApiReject) {
-          return Promise.reject(new Error('网络异常，暂时拿不到小米登录态（' + lastMintNote + '）'));
+        if (untrustedErr) return Promise.reject(untrustedErr);
+        if (sawCookieMissing && !sawApiReject) {
+          var ce = new Error(COOKIE_HINT);
+          ce.cookieMissing = true;
+          return Promise.reject(ce);
         }
-        //   ① 发生了什么（两条路都不通）；② 下一步点什么。
-        var e = new Error('小米登录态已过期，且脚本内置的凭据也失效了。' +
-          '点面板上的「去小米登录」登一次，回来再点「刷新登录态」');
+        // 纯网络失败（非 JSON 502 网关页或请求超时）不再误报过期，交回给失败重试流程。
+        if (!sawApiReject) {
+          return Promise.reject(new Error('网络异常，暂时拿不到小米登录态（' + (lastMintNote || 'network') + '）'));
+        }
+        var e = new Error(cfg.passToken
+          ? EXPIRED_HINT + '（脚本内置凭据也已失效）'
+          : EXPIRED_HINT);
         e.expired = true;
         return Promise.reject(e);
       }
       var w = ways[i++];
       return gm({ method: 'GET', url: loginUrl, headers: w.headers, anonymous: w.anonymous, timeout: 20000 })
         .then(function (r) {
-          var txt = String(r.responseText || '').replace('&&&START&&&', '');
+          var txt = String(r.responseText || '').replace('&&&START&&&', '').trim();
           var j = null;
           try { j = JSON.parse(txt); } catch (e) {}
-          //   这一支以前静默 next() 掉，现在留个痕，方便排查是"过期"还是"要验证"。
-          if (!j || j.result !== 'ok' || !j.location) {
-            lastMintNote = (j && (j.result || j.message)) || 'no-json';
-            // 只有「合法 JSON 且明确带 result 拒绝」才构成过期/验证信号；
-            // 非 JSON（502 网关页等）不算。
-            //   不完整」，不算认证拒绝；只有【明确拒绝】才置位。
-            if (j && j.result !== undefined && j.result !== 'ok') sawApiReject = true;
-            return next();
+          if (!j || typeof j !== 'object' || j.result !== 'ok' || !j.location) {
+            // 合法 JSON 且携带小米认证拒绝/未登录表单参数/二次验证信号才算过期，
+            // 非 JSON（如 502 HTML 网关页）不误判为登录过期。
+            var hasAuthSignal = !!(j && typeof j === 'object' && (
+              (j.result !== undefined && j.result !== 'ok') ||
+              j.notificationUrl ||
+              j._sign !== undefined ||
+              j.qs !== undefined ||
+              j.callback !== undefined ||
+              (j.code !== undefined && j.code !== 0)
+            ));
+            if (hasAuthSignal) {
+              sawApiReject = true;
+              lastMintNote = j.notificationUrl ? 'need-verify' :
+                (j.result && j.result !== 'ok' ? String(j.result) :
+                  (j.message || (j.code !== undefined && j.code !== 0 ? 'code=' + j.code : 'not-logged-in')));
+            } else {
+              lastMintNote = (j && (j.result || j.message)) || 'no-json';
+            }
+            return null;
+          }
+          if (!isTrustedXiaomiUrl(j.location)) {
+            lastMintNote = 'untrusted-redirect';
+            untrustedErr = new Error('拒绝非预期的换票重定向目标');
+            return null;
           }
           return gm({ method: 'GET', url: j.location, headers: w.headers, anonymous: w.anonymous, timeout: 25000 })
             .then(function (r2) {
-              return readCookieToken('serviceToken', stsDomain).then(function (v) {
-                var tok = parseSetCookie(r2.responseHeaders, 'serviceToken') || v;
-                if (!tok) { lastMintNote = 'no-serviceToken-cookie'; return next(); }
+              var headerTok = parseSetCookie(r2.responseHeaders, 'serviceToken');
+              if (headerTok) {
                 return {
-                  serviceToken: tok, ssecurity: j.ssecurity,
+                  serviceToken: headerTok, ssecurity: j.ssecurity,
+                  userId: String(j.userId || cfg.userId), cUserId: j.cUserId || cfg.cUserId,
+                  via: w.label
+                };
+              }
+              return readCookieToken('serviceToken', stsDomain, r2.finalUrl).then(function (ck) {
+                if (!ck.value) {
+                  sawCookieMissing = true;
+                  lastMintNote = ck.supported ? 'no-serviceToken-cookie' : 'no-gm-cookie-api';
+                  return null;
+                }
+                return {
+                  serviceToken: ck.value, ssecurity: j.ssecurity,
                   userId: String(j.userId || cfg.userId), cUserId: j.cUserId || cfg.cUserId,
                   via: w.label
                 };
               });
+            }, function (ev) {
+              lastMintNote = (ev && ev.message) || 'request-failed';
+              return null;
             });
-        })
-        .catch(function (ev) {
+        }, function (ev) {
           lastMintNote = (ev && ev.message) || 'request-failed';
-          return next();
+          return null;
+        })
+        .then(function (cred) {
+          return cred || next();
         });
     }
     return next();
   }
 
-  /* 主动续期（界面上「刷新登录态」那个按钮走的就是这里）。
-     手动点的场景 = 人已经在看着面板了，所以这里正常汇报进度。 */
-  function refreshCred() {
+  /* 主动续期（「刷新登录态」按钮及从小米登录页切回本页时的自动恢复入口）。
+     首次使用/换中枢时自动补齐 routerDid；若当前正停在输码界面，刷新后直接顺手填码。 */
+  function refreshCred(opts) {
+    opts = opts || {};
+    if (busy) {
+      if (!opts.fromReturn) {
+        if (!document.getElementById(BOX_ID)) showUI();
+        setStatus('正在处理中，请稍候…', 'work');
+      }
+      return Promise.resolve('');
+    }
+    clearRetryTimer();
+    busy = true;
     if (!document.getElementById(BOX_ID)) showUI();
-    setStatus('正在刷新登录态…', 'work');
+    setStatus(opts.fromReturn ? '检测到切回页面，正在验证小米登录态…' : '正在刷新登录态…', 'work');
+    var viaLabel = '浏览器登录态';
     return mintToken(CFG).then(function (cred) {
-      CFG.serviceToken = cred.serviceToken;
-      CFG.ssecurity = cred.ssecurity;
-      CFG.userId = cred.userId;
-      CFG.cUserId = cred.cUserId;
-      saveCfg(CFG);
-      return fetchPasscode(CFG, { serviceToken: cred.serviceToken, ssecurity: cred.ssecurity,
-        userId: cred.userId, cUserId: cred.cUserId }).then(function (code) {
-          //   否则小圆点会一直红着，下次真过期时反而看不出区别。
-          paused = false;
-          setExpired(false);
-          setStatus('登录态已刷新（' + cred.via + '），测试取码 ' + code + ' ✓', 'ok');
+      viaLabel = cred.via || viaLabel;
+      applyCred(cred);
+      return fetchWithDeviceAutoDiscover();
+    }).then(function (code) {
+      paused = false;
+      failStreak = 0;
+      needVerifyDid = false;
+      coolUntil = 0;
+      awaitingRelogin = false;
+      leftForRelogin = false;
+      setExpired(false);
+      if (readyPad()) {
+        setStatus('登录态已刷新（' + viaLabel + '），正在自动填码…', 'ok');
+        return submitCodeToPad(code).then(function () {
+          waitForLoginDone();
           return code;
-        }, function (e) {
-          setStatus('刷新后仍取不到码：' + e.message, 'err');
-          throw e;
         });
+      }
+      busy = false;
+      setStatus('登录态已刷新（' + viaLabel + '），取码校验通过 ✓', 'ok');
+      return code;
     }).catch(function (e) {
-      // 刷新都失败了 —— 这就是"必须去小米登录一次"的确定信号
-      if (e && (e.expired || e.authFailed)) setExpired(true);
-      setStatus('刷新失败：' + e.message +
-        (lastMintNote ? '（' + lastMintNote + '）' : ''), 'err');
+      busy = false;
+      if (e && e.cookieMissing) {
+        setExpired(false);
+        setStatus(e.message + (lastMintNote ? '（' + lastMintNote + '）' : ''), 'err');
+        throw e;
+      }
+      var isAuth = !!(e && (e.expired || e.authFailed));
+      if (isAuth) {
+        paused = true;
+        setExpired(true);
+      }
+      if (opts.fromReturn && isAuth) {
+        setStatus('尚未检测到新的小米登录态。完成小米登录后，再点「刷新登录态」', 'warn');
+        throw e;
+      }
+      var note = (lastMintNote && String(e.message || '').indexOf(lastMintNote) < 0)
+        ? '（' + lastMintNote + '）' : '';
+      setStatus((isAuth ? '' : '刷新失败：') + e.message + note, 'err');
       throw e;
     });
   }
@@ -567,35 +669,77 @@
   }
 
   /* 设备侧没响应（换过路由器 / 加过中枢 / 主备切换）→ 重新认一次设备。
-     这里是自动补救流程，成功不该打扰人；只有最终还是失败，才由上层 alertUI 兜住。 */
+     注意：若 resolveDid / 重试取码本身抛出明确的登录过期或 Cookie 缺失错误，
+     必须原样上抛，不能吞成旧的设备错误 e0。 */
   function retryByDevice(e0) {
     return resolveDid().then(function (did) {
       if (!did || String(did) === String(CFG.routerDid)) throw e0;
       CFG.routerDid = String(did); saveCfg(CFG);
-      return fetchPasscode(CFG, grant()).catch(function () { throw e0; });
-    }).catch(function () { throw e0; });
+      return fetchPasscode(CFG, grant()).catch(function (e2) {
+        if (e2 && (e2.expired || e2.authFailed || e2.cookieMissing)) throw e2;
+        throw e0;
+      });
+    }).catch(function (err) {
+      if (err && (err.expired || err.authFailed || err.cookieMissing)) throw err;
+      throw e0;
+    });
+  }
+
+  /* 已有内存票据时取码：缺 routerDid 先自动识别；上次填码未过时自动复核一次当前 IP 对应中枢；
+     旧设备接口报错（非认证错）自动重认一次。 */
+  function fetchWithDeviceAutoDiscover() {
+    var step;
+    if (!CFG.routerDid) {
+      step = resolveDid().then(function (did) {
+        CFG.routerDid = String(did); saveCfg(CFG);
+        needVerifyDid = false;
+        return CFG.routerDid;
+      });
+    } else if (needVerifyDid) {
+      // 上一轮取码成功但填进页面 9 秒没进去：可能本地 routerDid 绑到了另一台在线设备，复核一次
+      needVerifyDid = false;
+      step = resolveDid().then(function (did) {
+        if (did && String(did) !== String(CFG.routerDid)) {
+          CFG.routerDid = String(did); saveCfg(CFG);
+        }
+        return CFG.routerDid;
+      }, function (err) {
+        if (err && (err.expired || err.authFailed || err.cookieMissing)) throw err;
+        return CFG.routerDid;
+      });
+    } else {
+      step = Promise.resolve(CFG.routerDid);
+    }
+    return step.then(function () {
+      return fetchPasscode(CFG, grant()).catch(function (e1) {
+        if (e1 && e1.authFailed) throw e1;
+        return retryByDevice(e1);
+      });
+    });
   }
 
   function getPasscode() {
-    return fetchPasscode(CFG, grant()).catch(function (e1) {
-      if (!e1.authFailed) return retryByDevice(e1);      // 登录态没问题 → 是设备问题
+    var hadCachedCred = !!(CFG.serviceToken && CFG.ssecurity);
+    var credStep = hadCachedCred
+      ? Promise.resolve()
+      : mintToken(CFG).then(function (c) { applyCred(c); });
+    return credStep.then(function () {
+      return fetchWithDeviceAutoDiscover();
+    }).catch(function (e1) {
+      // 仅复用旧内存票据撞上 authFailed 时重换一次票并重试；冷启动已刚换过票不再重复撞
+      if (!hadCachedCred || !e1 || !e1.authFailed) throw e1;
       return mintToken(CFG).then(function (c) {
         applyCred(c);
-        return fetchPasscode(CFG, grant());
-      }).catch(function (e2) {
-        //   旧写法把它们丢掉、重新抛出最初的认证错误 e1，于是网络失败
-        //   会被界面误报成「登录过期」。只有续期阶段也明确认证拒绝时，
-        //   才走换设备兜底。
-        if (e2 && e2.authFailed) return retryByDevice(e2);
-        throw e2;
+        return fetchWithDeviceAutoDiscover();
       });
     });
   }
 
   function getPasscodeWithHint() {
     return getPasscode().catch(function (e) {
+      if (e && e.cookieMissing) throw e;
       if (e && (e.expired || e.authFailed)) {
-        var ne = new Error('小米登录态已过期。点面板「去小米登录」登一次，回来再点「刷新登录态」');
+        var ne = new Error(EXPIRED_HINT);
         ne.expired = true;
         ne.detail = e.detail || '';
         throw ne;
@@ -606,8 +750,27 @@
 
   /* --------------------------------------------------------------- 页面层 */
   var busy = false;
-  var paused = false;     // 连续失败后的暂停闸门：只有手动点「重试」才解除
-  var coolUntil = 0;      // 冷却：刚补完码先让页面稳定一会儿，别再动手
+  var paused = false;     // 连续失败后的暂停闸门：只有手动点「重试」、刷新成功或手动进入后才解除
+  var coolUntil = 0;      // 冷却：刚补完码或刚超时后先等一会儿，别疯狂重入
+  var awaitingRelogin = false;   // 点过「去小米登录」后等待切回标签页自动恢复一次
+  var leftForRelogin = false;
+  var needVerifyDid = false;     // 填码 9 秒未放行时，下次重试前自动核对一次当前中枢 routerDid
+  var retryTimer = null;
+
+  function clearRetryTimer() {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  }
+  function scheduleRetry(delayMs) {
+    clearRetryTimer();
+    retryTimer = setTimeout(function () {
+      retryTimer = null;
+      if (!busy && !paused && CFG.auto && readyPad()) {
+        // 已到退避重试点，清掉自身设置的冷却，避免定时器提前 1ms 唤醒时被 coolUntil 误拦
+        coolUntil = 0;
+        autoLogin('退避重试');
+      }
+    }, delayMs);
+  }
 
   /* 界面 A：首次登录的虚拟键盘（10 个 .pin-number） */
   function pinPad() {
@@ -615,29 +778,75 @@
     return ns && ns.length >= 6 ? ns : null;
   }
 
-  /* 界面 B：连接断开后的输码框 —— 一个真实的 <input class="pin-code-input" maxlength=6>。
-     这是和界面 A 完全不同的 DOM，必须单独识别，否则断连后脚本形同不存在。 */
+  /* 界面 B：连接断开后的输码框 —— 真实的 <input class="pin-code-input" maxlength=6>。
+     支持多节点遍历，过滤 disabled/readOnly/display:none/visibility:hidden/零尺寸节点，
+     但保留 opacity:0（部分 6 格验证码组件会用透明 input 覆盖在视觉格子上接收输入）。 */
   function inputPad() {
-    var el = document.querySelector('input.pin-code-input');
-    if (!el || el.disabled || el.readOnly) return null;
-    if (typeof el.getBoundingClientRect === 'function') {
-      var r = el.getBoundingClientRect();
-      if (r && r.width === 0 && r.height === 0) return null;   // 不可见（隐藏在其他页签里）
+    var list = document.querySelectorAll('input.pin-code-input');
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (!el || el.disabled || el.readOnly) continue;
+      try {
+        if (typeof window.getComputedStyle === 'function') {
+          var cs = window.getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+        }
+      } catch (e) {}
+      if (typeof el.getBoundingClientRect === 'function') {
+        var r = el.getBoundingClientRect();
+        if (r && r.width === 0 && r.height === 0) continue;
+      }
+      return el;
     }
-    return el;
+    return null;
   }
 
   /* 页面上当前有输码界面吗（两种都算） */
   function readyPad() { return !!(pinPad() || inputPad()); }
 
-  /* React 受控 input：直接 el.value = x 会被 React 的 value tracker 当成"没变"，
-     onChange 不触发 → 必须用原型上的原生 setter 赋值，再派发 input 事件。 */
-  function setInputValue(el, code) {
+  function writeNativeInputValue(el, val) {
     try {
       var d = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-      if (d && d.set) d.set.call(el, code); else el.value = code;
-    } catch (e) { el.value = code; }
+      if (d && d.set) d.set.call(el, val); else el.value = val;
+    } catch (e) { el.value = val; }
+  }
+
+  function dispatchInputEvent(el, data) {
+    try {
+      if (typeof window.InputEvent === 'function') {
+        el.dispatchEvent(new window.InputEvent('input', {
+          bubbles: true,
+          data: data,
+          inputType: data ? 'insertText' : 'deleteContentBackward'
+        }));
+        return;
+      }
+    } catch (e) {}
     try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+  }
+
+  /* React 受控 input：重试时小米 5 分钟内会返回同一个 6 位码，如果框里已留着旧值或
+     React 内部 _valueTracker 记录着相同值，直接写入会被吞掉 onChange。
+     因此先 focus、有旧值先清空、并重置 _valueTracker，再以 InputEvent 写入。 */
+  function setInputValue(el, code) {
+    try { if (typeof el.focus === 'function') el.focus(); } catch (e) {}
+    var prev = String(el.value || '');
+    if (prev) {
+      try {
+        if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+          el._valueTracker.setValue(prev);
+        }
+      } catch (e) {}
+      writeNativeInputValue(el, '');
+      dispatchInputEvent(el, '');
+    }
+    try {
+      if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+        el._valueTracker.setValue('');
+      }
+    } catch (e) {}
+    writeNativeInputValue(el, code);
+    dispatchInputEvent(el, code);
     try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
   }
 
@@ -671,76 +880,104 @@
     });
   }
 
-  var failStreak = 0;
-  function autoLogin(reason) {
-    if (busy || paused) return;           // ★ 暂停中：DOM 变化/自动入口都不再触发
-    if (!CFG.auto) return;
-    if (!readyPad()) return;
-    if (Date.now() < coolUntil) return;   // 刚补过码，等页面稳一会儿再动手
-    busy = true;
-    // 静默期间不汇报进度：主面板默认不出现，成功就是成功，不需要人知道。
-    getPasscodeWithHint().then(function (code) {
-      var inp = inputPad();
-      if (inp) {
-        // 断连界面：一次填满 6 位，满 6 位页面自己提交
-        setInputValue(inp, code);
-        return null;
-      }
-      if (!pinPad()) throw new Error('输码界面已消失');
-      return fillCode(code).then(function (ok) {
-        if (!ok) throw new Error('自动点击失败，请手动输入');
-      });
-    }).then(function () {
+  function submitCodeToPad(code) {
+    var inp = inputPad();
+    if (inp) {
+      // 断连界面：一次填满 6 位，满 6 位页面自己提交
+      setInputValue(inp, code);
+      return Promise.resolve();
+    }
+    if (!pinPad()) return Promise.reject(new Error('输码界面已消失'));
+    return fillCode(code).then(function (ok) {
+      if (!ok) throw new Error('自动点击失败，请手动输入');
+    });
+  }
+
+  function waitForLoginDone() {
+    return new Promise(function (resolve) {
       // 界面一消失就说明进去了：立刻把气泡藏掉（不等固定延时）
       var waited = 0;
       var t = setInterval(function () {
         waited += 300;
         if (!readyPad()) {
           clearInterval(t);
+          clearRetryTimer();
           busy = false;
           failStreak = 0;
+          needVerifyDid = false;
           coolUntil = Date.now() + 15000;   // 给页面 15 秒稳定期
           hideUI();
+          resolve(true);
           return;
         }
         if (waited >= 9000) {
           clearInterval(t);
           busy = false;
           failStreak++;
-          // 断连补码可能反复出现：连续失败就别再刷云端了，交回给人
+          // 取码成功但 9 秒未放行：下次重试前先复核当前中枢 did（防旧设备在线导致取错码）
+          needVerifyDid = true;
+          // 断连补码可能反复出现：连续失败 3 次就别再刷云端了，交回给人
           if (failStreak >= 3) {
-            paused = true;   // ★ 真暂停：入口全部封住，只有手动重试能解除
-            alertUI('自动补码连续失败，已暂停。点这里重试', 'err',
-              function () { failStreak = 0; paused = false; autoLogin('手动重试'); });
+            clearRetryTimer();
+            paused = true;   // ★ 真暂停：入口全部封住，只有手动重试或手动进入能解除
+            alertUI('自动补码连续失败，已暂停。点这里重试（若页面长时间断连，刷新网页后再试）', 'err',
+              function () { failStreak = 0; paused = false; coolUntil = 0; autoLogin('手动重试', true); });
           } else {
-            alertUI('若没进去，点这里重试', 'warn', autoLogin);
+            coolUntil = Date.now() + 4500;
+            alertUI('若没进去，点这里重试（稍后将自动重试）', 'warn',
+              function () { clearRetryTimer(); coolUntil = 0; autoLogin('手动重试', true); });
+            if (CFG.auto) scheduleRetry(4500);
           }
+          resolve(false);
         }
       }, 300);
+    });
+  }
+
+  var failStreak = 0;
+  function autoLogin(reason, force) {
+    var manual = !!force || reason === '手动' || reason === '手动重试';
+    if (busy || (paused && !manual)) return;   // ★ 暂停中：DOM 变化/自动入口都不再触发
+    if (!manual && !CFG.auto) return;
+    if (!readyPad()) {
+      if (manual) alertUI('当前页面未检测到输码界面', 'warn');
+      return;
+    }
+    if (!manual && Date.now() < coolUntil) return;   // 刚补过码或退避中，先别重入
+    clearRetryTimer();
+    busy = true;
+    // 静默期间不汇报进度：主面板默认不出现，成功就是成功，不需要人知道。
+    getPasscodeWithHint().then(function (code) {
+      setExpired(false);
+      return submitCodeToPad(code);
+    }).then(function () {
+      waitForLoginDone();
     }).catch(function (e) {
       busy = false;
       failStreak++;
-      //   过期时给出固定说法（而不是把接口原文抛给用户），并把常驻小圆点
-      //   点成红的、把面板叫出来，让"该去哪儿重登"一眼可见。
-      //   判据只认确定信号：e.expired（mintToken 两条路都不通）、
-      //   或 e.authFailed（取码接口回了 auth / signature 类错误）。
-      //   刻意**不**把网络错误算进来 —— 那会把网络抖动误报成过期，
-      //   骗人去白登一次。
-      var isExpired = !!(e && (e.expired || e.authFailed));
-      if (isExpired) {
-        //   「刷新登录态」成功或手动重试才解除。
+      // 判据只认确定信号：e.cookieMissing（脚本管理器未读到 Cookie）、
+      // e.expired（mintToken 确认未登录/拒绝）、e.authFailed（取码接口 auth/signature 错误）。
+      // 刻意不把网络抖动算作过期，避免误导用户重复登录。
+      if (e && e.cookieMissing) {
+        paused = true;
+        setExpired(false);
+        alertUI(e.message, 'err', function () {
+          failStreak = 0; paused = false; autoLogin('手动重试', true);
+        });
+      } else if (e && (e.expired || e.authFailed)) {
+        // 过期即锁定自动入口，「刷新登录态」成功或手动重试才解除。
         paused = true;
         setExpired(true);
-        alertUI('小米登录态已过期。点「去小米登录」登一次，回来点「刷新登录态」',
-          'err', function () {
-            setExpired(false); failStreak = 0; paused = false; autoLogin('手动重试');
-          });
+        alertUI(EXPIRED_HINT, 'err', function () {
+          setExpired(false); failStreak = 0; paused = false; autoLogin('手动重试', true);
+        });
       } else if (failStreak >= 3) {
         paused = true;     // ★ 真暂停：入口全部封住
         alertUI('自动登录连续失败：' + e.message + '（已暂停）', 'err',
-          function () { failStreak = 0; paused = false; autoLogin('手动重试'); });
+          function () { failStreak = 0; paused = false; autoLogin('手动重试', true); });
       } else {
-        alertUI('失败：' + e.message, 'err', autoLogin);
+        alertUI('失败：' + e.message, 'err',
+          function () { autoLogin('手动重试', true); });
       }
       console.warn('[极客版自动登录]', e, e.detail || '', 'mintNote=' + lastMintNote);
     });
@@ -831,7 +1068,7 @@
       'border-radius:8px;cursor:pointer;font-size:12.5px';
     btnEl.onclick = function () {
       paused = false; coolUntil = 0; failStreak = 0;
-      autoLogin('手动');
+      autoLogin('手动', true);
     };
     var tgl = document.createElement('label');
     tgl.style.cssText = 'display:flex;align-items:center;gap:4px;color:#5a6472;cursor:pointer';
@@ -841,25 +1078,38 @@
     tgl.appendChild(cb); tgl.appendChild(document.createTextNode('自动'));
     var rf = document.createElement('button');
     rf.textContent = '刷新登录态';
-    rf.title = '登录态过期时点这里（会借用浏览器里已登录的小米账号）';
+    rf.title = '借用浏览器里已登录的小米账号刷新登录态；处于输码页时会自动填码';
     rf.style.cssText = 'padding:5px 10px;border:1px solid #d8dde5;background:#f7f8fa;color:#1a1a1a;' +
       'border-radius:8px;cursor:pointer;font-size:12.5px';
     rf.onclick = function () { refreshCred().catch(function () {}); };
     var gl = document.createElement('button');
     gl.textContent = '去小米登录';
-    gl.title = '在新标签打开小米登录页；登完回来点「刷新登录态」';
+    gl.title = '在新标签打开小米登录页；登录完成后切回本页会自动恢复';
     gl.style.cssText = 'padding:5px 10px;border:1px solid #d8dde5;background:#f7f8fa;color:#1a1a1a;' +
       'border-radius:8px;cursor:pointer;font-size:12.5px';
     gl.onclick = function () {
-      try { window.open('https://account.xiaomi.com/pass/serviceLogin?sid=mijia', '_blank'); } catch (e) {}
-      setStatus('已打开小米登录页。登完回来点「刷新登录态」', 'work');
+      awaitingRelogin = true;
+      leftForRelogin = false;
+      var win = null;
+      try { win = window.open(LOGIN_PAGE_URL, '_blank'); } catch (e) {}
+      if (win) {
+        setStatus('已打开小米登录页。完成登录后切回本页会自动恢复，也可手动点「刷新登录态」', 'work');
+      } else {
+        setStatusWithLink('如未自动弹出登录页，请点此 ', '打开小米登录页', LOGIN_PAGE_URL,
+          '；登录完成后切回本页会自动恢复，或点「刷新登录态」');
+      }
     };
     bar.appendChild(btnEl); bar.appendChild(tgl); bar.appendChild(rf); bar.appendChild(gl);
 
     var helpBox = document.createElement('div');
     helpBox.style.cssText = 'display:none;margin-top:8px;padding:6px 8px;background:#f6f8fb;' +
       'border-radius:8px;color:#3a4450;white-space:pre-line;font-size:12px';
-    helpBox.textContent = '交流反馈进群 添加：ezerrrr (ezer小小ai助手真人版）';
+    helpBox.textContent = [
+      '登录态过期：点「去小米登录」完成登录，切回本页会自动恢复，或手动点「刷新登录态」。',
+      '若仍提示失败：确认使用新版 Tampermonkey、允许小米域名权限，并避免无痕模式。',
+      '快捷键：Ctrl+Alt+L 可随时展开/收起本面板。',
+      '交流反馈进群 添加：ezerrrr (ezer小小ai助手真人版）'
+    ].join('\n');
     var legalBox = document.createElement('div');
     legalBox.style.cssText = 'display:none;margin-top:8px;padding:6px 8px;background:#f6f8fb;' +
       'border-radius:8px;color:#3a4450;white-space:pre-line;font-size:12px';
@@ -907,7 +1157,7 @@
   function showUI() {
     if (document.getElementById(BOX_ID)) return;
     buildUI();
-    if (expired) setStatus('小米登录态已过期。点「去小米登录」登一次，回来点「刷新登录态」', 'err');
+    if (expired) setStatus(EXPIRED_HINT, 'err');
     else if (pinPad()) setStatus('检测到登录界面，可点下方按钮手动取码', 'work');
     else if (inputPad()) setStatus('中枢连接断开，会自动补一个登录码重连', 'work');
     else if (looksLoggedIn()) setStatus('已登录。登录态过期时点「刷新登录态」', 'ok');
@@ -930,6 +1180,23 @@
       (kind === 'warn' ? '#c46a00' : '#5a6472'));
     if (onClick) { statusEl.style.cursor = 'pointer'; statusEl.onclick = onClick; }
     else { statusEl.style.cursor = 'default'; statusEl.onclick = null; }
+  }
+
+  function setStatusWithLink(prefix, linkText, href, suffix) {
+    if (!statusEl) return;
+    statusEl.textContent = '';
+    statusEl.style.color = '#5a6472';
+    statusEl.style.cursor = 'default';
+    statusEl.onclick = null;
+    statusEl.appendChild(document.createTextNode(prefix));
+    var a = document.createElement('a');
+    a.textContent = linkText;
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.cssText = 'color:#2f7cff;text-decoration:underline';
+    statusEl.appendChild(a);
+    statusEl.appendChild(document.createTextNode(suffix));
   }
 
   /* 默认静默：主面板不建出来，只有右下角一个小圆点。
@@ -1037,6 +1304,22 @@
     // 失败或登录过期时自动弹出面板提示）。
     buildDot();
     manualBind();
+    document.addEventListener('visibilitychange', function () {
+      if (!awaitingRelogin) return;
+      if (document.hidden) {
+        leftForRelogin = true;
+        return;
+      }
+      if (!leftForRelogin) return;
+      awaitingRelogin = false;
+      leftForRelogin = false;
+      setTimeout(function () {
+        if (busy) return;
+        if (expired || readyPad()) {
+          refreshCred({ fromReturn: true }).catch(function () {});
+        }
+      }, 400);
+    });
     var tries = 0;
     var timer = setInterval(function () {
       tries++;
@@ -1046,7 +1329,45 @@
       if (tries >= 10 && looksLoggedIn()) { clearInterval(timer); return; }
       if (tries > 40) clearInterval(timer);
     }, 300);
-    var mo = new MutationObserver(function () {
+    function isOwnNode(node) {
+      var cur = node;
+      while (cur) {
+        if (cur.id === BOX_ID || cur.id === DOT_ID) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    function isOwnMutation(records) {
+      if (!records || !records.length) return false;
+      for (var i = 0; i < records.length; i++) {
+        var r = records[i];
+        if (!r) continue;
+        if (isOwnNode(r.target)) continue;
+        // 挂载/卸载脚本自身面板（document.body 直接子节点变化）也算自身改动，绝不自激触发重试
+        var added = r.addedNodes || [], removed = r.removedNodes || [];
+        var touched = added.length + removed.length;
+        if (touched > 0) {
+          var allOwn = true;
+          for (var a = 0; a < added.length; a++) { if (!isOwnNode(added[a])) { allOwn = false; break; } }
+          for (var b = 0; allOwn && b < removed.length; b++) { if (!isOwnNode(removed[b])) { allOwn = false; break; } }
+          if (allOwn) continue;
+        }
+        return false;
+      }
+      return true;
+    }
+    var mo = new MutationObserver(function (records) {
+      if (isOwnMutation(records)) return;
+      // 用户手动输码进入已登录页后，自动解除非过期类暂停/退避重试并收起旧提示卡片
+      if (!busy && !expired && !readyPad() && looksLoggedIn() && (paused || alerted || failStreak > 0)) {
+        clearRetryTimer();
+        paused = false;
+        failStreak = 0;
+        needVerifyDid = false;
+        coolUntil = Date.now() + 15000;
+        hideUI();
+        return;
+      }
       if (readyPad() && !busy && !paused) autoLogin('DOM变化');
     });
     try { mo.observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}

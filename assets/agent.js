@@ -64,13 +64,23 @@
   }
   /* 界面 B：中枢连接断开后的真实 <input class="pin-code-input" maxlength=6> */
   function inputPad() {
-    var el = document.querySelector('input.pin-code-input');
-    if (!el || el.disabled || el.readOnly) return null;
-    try {
-      var r = el.getBoundingClientRect();
-      if (r && r.width === 0 && r.height === 0) return null;
-    } catch (e) { }
-    return el;
+    var list = document.querySelectorAll('input.pin-code-input');
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (!el || el.disabled || el.readOnly) continue;
+      try {
+        if (typeof window.getComputedStyle === 'function') {
+          var cs = window.getComputedStyle(el);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+        }
+      } catch (e) { }
+      try {
+        var r = el.getBoundingClientRect();
+        if (r && r.width === 0 && r.height === 0) continue;
+      } catch (e) { }
+      return el;
+    }
+    return null;
   }
   function pad() {
     if (pinPad()) return 'pin-number';
@@ -83,14 +93,45 @@
   }
 
   /* --------------------------------------------------------------- 填码 */
-  /* React 受控 input：直接 el.value = x 会被 value tracker 当"没变"，
-     onChange 不触发 → 必须走原型上的原生 setter，再派发 input 事件。 */
-  function setInputValue(el, code) {
+  function writeNativeInputValue(el, val) {
     try {
       var d = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-      if (d && d.set) d.set.call(el, code); else el.value = code;
-    } catch (e) { el.value = code; }
+      if (d && d.set) d.set.call(el, val); else el.value = val;
+    } catch (e) { el.value = val; }
+  }
+  function dispatchInputEvent(el, data) {
+    try {
+      if (typeof window.InputEvent === 'function') {
+        el.dispatchEvent(new window.InputEvent('input', {
+          bubbles: true,
+          data: data,
+          inputType: data ? 'insertText' : 'deleteContentBackward'
+        }));
+        return;
+      }
+    } catch (e) { }
     try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) { }
+  }
+  /* React 受控 input：先 focus，有旧值先清空，重置 _valueTracker，再走原生 setter + InputEvent */
+  function setInputValue(el, code) {
+    try { if (typeof el.focus === 'function') el.focus(); } catch (e) { }
+    var prev = String(el.value || '');
+    if (prev) {
+      try {
+        if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+          el._valueTracker.setValue(prev);
+        }
+      } catch (e) { }
+      writeNativeInputValue(el, '');
+      dispatchInputEvent(el, '');
+    }
+    try {
+      if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+        el._valueTracker.setValue('');
+      }
+    } catch (e) { }
+    writeNativeInputValue(el, code);
+    dispatchInputEvent(el, code);
     try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) { }
   }
 
